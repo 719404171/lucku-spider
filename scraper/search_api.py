@@ -409,28 +409,47 @@ def save_search_results(results: List[Dict], filepath: str):
 #  详情页商品状态价格
 # ============================================================
 
+def _clean_chip(o: Dict) -> Dict:
+    return {
+        "condition_id": o.get("conditionId"),
+        "condition_code": o.get("conditionCode", ""),
+        "text": o.get("text", ""),
+        "used_min_price": o.get("usedMinPrice"),
+        "has_listing": bool(o.get("hasListing", False)),
+    }
+
+
 def _parse_condition_chips(html: str) -> List[Dict]:
     """
     从详情页 HTML 中解析每个「商品状态」chip。
     返回 [{condition_id, condition_code, text, used_min_price, has_listing}, ...]
+
+    注意：chips 位于 Next.js RSC payload 的 chipsData.chips 中，原始 HTML 里
+    引号是转义形式（\\"conditionId\\"），必须先在解码后的文本里定位，
+    旧版未转义的 JSON 片段作为兜底。
     """
-    chips = []
+    text = _decode_rsc_text(html)
+    data = _first_json_object(text, "chipsData") if text else None
+    if not data:
+        # 兼容旧结构：chipsData 可能不存在，直接找含 conditionId 的对象
+        data = _enclosing_json_object(text, '"conditionId"') if text else None
+
+    chips: List[Dict] = []
+    for o in (data or {}).get("chips") or []:
+        if isinstance(o, dict) and "conditionId" in o:
+            chips.append(_clean_chip(o))
+    if chips:
+        return chips
+
+    # 兜底：原始 HTML 中未转义的 JSON 片段
     pat = re.compile(r'\{"conditionId":\s*\d+[^{}]*\}')
     for m in pat.finditer(html):
-        frag = m.group(0)
         try:
-            o = json.loads(frag)
+            o = json.loads(m.group(0))
         except Exception:
             continue
-        if "conditionId" not in o:
-            continue
-        chips.append({
-            "condition_id": o.get("conditionId"),
-            "condition_code": o.get("conditionCode", ""),
-            "text": o.get("text", ""),
-            "used_min_price": o.get("usedMinPrice"),
-            "has_listing": bool(o.get("hasListing", False)),
-        })
+        if "conditionId" in o:
+            chips.append(_clean_chip(o))
     return chips
 
 

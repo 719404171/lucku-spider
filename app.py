@@ -836,6 +836,7 @@ def _run_price_update_impl():
                         pass
             else:
                 result["fail"] += 1
+                print(f"[AUTO_UPDATE] [{cid}] 抓取不到成色价格（可能已下架或页面结构变化）")
         except Exception as e:
             result["fail"] += 1
             print(f"[AUTO_UPDATE] [{cid}] 失败: {e}")
