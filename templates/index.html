@@ -1003,26 +1003,56 @@ async function saveAutoUpdateSettings() {
   }
 }
 
+async function readJson(res) {
+  const txt = await res.text();
+  try {
+    return JSON.parse(txt);
+  } catch (e) {
+    const hint = res.status >= 500
+      ? '服务器或反向代理超时/异常'
+      : '服务器返回了非 JSON 内容';
+    throw new Error(`${hint}（HTTP ${res.status}）`);
+  }
+}
+
 async function runAutoUpdateNow() {
   const btn = event.target;
   const statusEl = document.getElementById('autoUpdateStatus');
   btn.disabled = true;
   btn.textContent = '⏳ 更新中...';
   statusEl.innerHTML = '⏳ 正在更新价格（仅限 is_update=1 的卡片），请稍候...';
+  let timer = null;
   try {
     const res = await fetch('/api/auto-update/run-now', {method: 'POST'});
-    const data = await res.json();
-    if (data.success) {
-      statusEl.innerHTML = `<span style="color:#22c55e">✅ ${data.message}</span>
-        <span style="margin-left:12px;font-size:12px;color:var(--text-muted)">更新 ${data.total} 张 | 成功 ${data.updated} 张 | 失败 ${data.failed} 张</span>`;
-    } else {
-      statusEl.innerHTML = `<span style="color:#ef4444">❌ ${data.error || '更新失败'}</span>`;
-    }
+    const data = await readJson(res);
+    if (!data.success) throw new Error(data.error || '启动更新失败');
+
+    // 后台任务已启动，轮询进度
+    timer = setInterval(async () => {
+      try {
+        const sres = await fetch('/api/auto-update/status');
+        const st = await readJson(sres);
+        if (st.running) {
+          statusEl.innerHTML = `⏳ 正在更新价格 [${st.done}/${st.total}] ${st.progress || ''}
+            <span style="margin-left:12px;font-size:12px;color:var(--text-muted)">成功 ${st.success} 张 | 失败 ${st.fail} 张</span>`;
+          return;
+        }
+        clearInterval(timer);
+        btn.disabled = false;
+        btn.textContent = '🔄 手动更新';
+        statusEl.innerHTML = `<span style="color:#22c55e">✅ ${st.message || '更新完成'}</span>
+          <span style="margin-left:12px;font-size:12px;color:var(--text-muted)">共 ${st.total} 张 | 成功 ${st.success} 张 | 失败 ${st.fail} 张</span>`;
+        loadStats();
+      } catch(e) {
+        // 单次轮询失败不打断，继续下一次
+      }
+    }, 2000);
   } catch(e) {
+    if (timer) clearInterval(timer);
     statusEl.innerHTML = `<span style="color:#ef4444">❌ 请求失败: ${e.message}</span>`;
+    btn.disabled = false;
+    btn.textContent = '🔄 手动更新';
   }
-  btn.disabled = false;
-  btn.textContent = '🔄 手动更新';
 }
 
 async function statsUpdateCard(cardId, btn) {

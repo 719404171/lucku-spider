@@ -73,6 +73,46 @@ def get_auth() -> tuple:
 # 全局状态
 crawl_status = {"running": False, "progress": "", "total": 0, "done": 0, "match": 0}
 
+# 价格更新任务状态（写入 json 文件，避免 gunicorn 多 worker 内存状态不一致）
+AUTO_UPDATE_STATUS_FILE = os.path.join(DATA_DIR, "auto_update_status.json")
+_EMPTY_AUTO_UPDATE_STATUS = {"running": False, "total": 0, "done": 0,
+                             "success": 0, "fail": 0, "progress": "",
+                             "message": "", "started_at": "", "finished_at": "",
+                             "heartbeat": 0}
+
+
+def load_auto_update_status() -> dict:
+    """读取价格更新任务状态"""
+    st = dict(_EMPTY_AUTO_UPDATE_STATUS)
+    try:
+        with open(AUTO_UPDATE_STATUS_FILE, "r", encoding="utf-8") as f:
+            st.update(json.load(f))
+    except Exception:
+        pass
+    return st
+
+
+def save_auto_update_status(**kwargs) -> dict:
+    """更新价格更新任务状态并落盘"""
+    st = load_auto_update_status()
+    st.update(kwargs)
+    st["heartbeat"] = time.time()
+    try:
+        with open(AUTO_UPDATE_STATUS_FILE, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return st
+
+
+def is_auto_update_running() -> bool:
+    """任务是否在跑（心跳超过 180 秒视为异常中断，避免卡死无法重试）"""
+    st = load_auto_update_status()
+    if not st.get("running"):
+        return False
+    return (time.time() - float(st.get("heartbeat") or 0)) < 180
+
+
 # ============================================================
 #  汇率（JPY -> HKD，存入 fx_rate 表；每次查询自动抓新汇率，
 #  抓不到就用数据库最新汇率）
@@ -665,7 +705,26 @@ def _save_settings(s):
         json.dump(s, f, ensure_ascii=False, indent=2)
 
 def _run_price_update():
-    """执行一次价格更新：遍历数据库卡片，刷新 condition_prices 和 min_price"""
+    """执行一次价格更新（带状态上报，供前端轮询）"""
+    save_auto_update_status(running=True, total=0, done=0, success=0, fail=0,
+                            progress="初始化...", message="",
+                            started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            finished_at="")
+    try:
+        result = _run_price_update_impl()
+        save_auto_update_status(
+            message=f"更新完成：成功 {result['success']} 张，失败 {result['fail']} 张，共 {result['total']} 张")
+        return result
+    except Exception as e:
+        save_auto_update_status(message=f"执行失败：{e}")
+        raise
+    finally:
+        save_auto_update_status(running=False,
+                               finished_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def _run_price_update_impl():
+    """遍历数据库卡片，刷新 condition_prices 和 min_price"""
     result = {"success": 0, "fail": 0, "total": 0, "skip": 0, "details": []}
     if not HAS_MYSQL:
         print("[AUTO_UPDATE] MySQL 不可用，跳过")
@@ -689,6 +748,7 @@ def _run_price_update():
             unique.append(c)
 
     result["total"] = len(unique)
+    save_auto_update_status(total=result["total"], progress=f"准备更新 {result['total']} 张卡片...")
     print(f"[AUTO_UPDATE] 开始更新 {result['total']} 张卡片价格...")
 
     # 读取回收和售卖百分比
@@ -780,6 +840,10 @@ def _run_price_update():
             result["fail"] += 1
             print(f"[AUTO_UPDATE] [{cid}] 失败: {e}")
 
+        # 每张卡片上报一次进度（同时作为心跳，避免被判定为中断）
+        save_auto_update_status(done=i + 1, success=result["success"], fail=result["fail"],
+                                progress=f"[{i+1}/{result['total']}] {cid}")
+
         if (i + 1) % 10 == 0:
             print(f"[AUTO_UPDATE] 进度 {i+1}/{result['total']}")
 
@@ -806,6 +870,9 @@ def _scheduler_loop():
                 run_key = f"{today}_{time_str}"
                 if (time_str == t1 or time_str == t2) and run_key != last_run_date:
                     last_run_date = run_key
+                    if is_auto_update_running():
+                        print("[AUTO_UPDATE] 已有更新任务在运行，跳过本次定时触发")
+                        continue
                     print(f"[AUTO_UPDATE] 定时触发 {time_str}")
                     try:
                         _run_price_update()
@@ -851,18 +918,35 @@ def api_set_auto_update_settings():
 @app.route("/api/auto-update/run-now", methods=["POST"])
 @api_login_required
 def api_run_auto_update_now():
-    """手动触发一次价格更新（同步执行，返回完整结果）"""
-    try:
-        result = _run_price_update()
-        return jsonify({
-            "success": True,
-            "total": result["total"],
-            "updated": result["success"],
-            "failed": result["fail"],
-            "message": f"更新完成：成功 {result['success']} 张，失败 {result['fail']} 张，共 {result['total']} 张"
-        })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    """手动触发一次价格更新（后台线程执行，前端轮询 /api/auto-update/status）
+
+    注意：卡片较多时同步执行会超过 nginx/gunicorn 超时（返回 HTML 504 页面），
+    因此这里立即返回，实际进度通过状态接口查询。
+    """
+    if is_auto_update_running():
+        return jsonify({"success": False, "error": "价格更新任务正在运行中，请等待完成"}), 409
+
+    def _worker():
+        try:
+            _run_price_update()
+        except Exception as e:
+            print(f"[AUTO_UPDATE] 手动更新异常: {e}")
+
+    save_auto_update_status(running=True, total=0, done=0, success=0, fail=0,
+                            progress="初始化...", message="",
+                            started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            finished_at="")
+    threading.Thread(target=_worker, daemon=True).start()
+    return jsonify({"success": True, "async": True, "message": "已开始更新价格"})
+
+
+@app.route("/api/auto-update/status")
+@api_login_required
+def api_auto_update_status():
+    """查询价格更新任务进度（异常中断的旧状态不再显示为运行中）"""
+    st = load_auto_update_status()
+    st["running"] = is_auto_update_running()
+    return jsonify(st)
 
 
 @app.route("/api/stats/delete", methods=["POST"])
